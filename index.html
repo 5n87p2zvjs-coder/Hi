@@ -12,21 +12,23 @@ html,body{height:100%;background:var(--bg);color:var(--ink);font:16px/1.45 -appl
 #stage{position:fixed;inset:0}
 video{width:100%;height:100%;object-fit:cover;background:#000}
 video.mirror{transform:scaleX(-1)}
-#top{position:fixed;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top) + 10px) 14px 10px;display:flex;gap:8px;align-items:center;background:linear-gradient(#000a,#0000)}
+#top{position:fixed;top:0;left:0;right:0;padding:calc(env(safe-area-inset-top) + 10px) 14px 10px;display:flex;gap:8px;align-items:center;background:linear-gradient(#000b,#0000)}
 #dot{width:10px;height:10px;border-radius:50%;background:var(--dim);flex:none}
 #dot.live{background:var(--acc);box-shadow:0 0 10px var(--acc)}
 #dot.busy{background:#ffd166}
 #status{font-size:13px;color:var(--dim);flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#cap{position:fixed;left:0;right:0;bottom:0;padding:18px 16px calc(env(safe-area-inset-bottom) + 16px);background:linear-gradient(#0000,#000d 35%)}
-#text{font-size:20px;font-weight:600;min-height:2.9em;text-shadow:0 1px 3px #000}
+#status.err{color:var(--bad);white-space:normal}
+#cap{position:fixed;left:0;right:0;bottom:0;padding:18px 16px calc(env(safe-area-inset-bottom) + 16px);background:linear-gradient(#0000,#000d 30%)}
+#text{font-size:19px;font-weight:600;min-height:2.9em;max-height:7.5em;overflow:auto;text-shadow:0 1px 3px #000}
 #row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
-button,select{font:inherit;font-size:15px;color:var(--ink);background:#ffffff1f;border:1px solid #ffffff33;border-radius:12px;min-height:44px;padding:0 14px;-webkit-appearance:none}
-button.main{background:var(--acc);color:#04140c;border:0;font-weight:700;flex:1}
-button.on{background:#ffffff44}
+button,select{font:inherit;font-size:15px;color:var(--ink);background:#ffffff1f;border:1px solid #ffffff33;border-radius:12px;min-height:44px;padding:0 12px;-webkit-appearance:none}
+button.main{background:var(--acc);color:#04140c;border:0;font-weight:700;flex:1;min-width:90px}
+button:disabled{opacity:.5}
 #prompt{width:100%;margin-top:8px;font:inherit;font-size:16px;color:var(--ink);background:#ffffff14;border:1px solid #ffffff2a;border-radius:12px;padding:10px 12px}
+#custom{width:100%;margin-top:8px;font:inherit;font-size:16px;color:var(--ink);background:#ffffff14;border:1px solid #ffffff2a;border-radius:12px;padding:10px 12px}
+#prompt[hidden],#custom[hidden]{display:none}
 #bar{height:4px;background:#ffffff22;border-radius:2px;margin-top:10px;overflow:hidden;display:none}
 #bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .2s}
-.err{color:var(--bad)}
 </style>
 </head>
 <body>
@@ -40,30 +42,96 @@ button.on{background:#ffffff44}
   <div id="row">
     <button id="go" class="main">Start</button>
     <button id="flip">Flip</button>
-    <button id="voice" class="on">Voice on</button>
-    <select id="size" aria-label="Model">
-      <option value="HuggingFaceTB/SmolVLM-256M-Instruct">Fast</option>
-      <option value="HuggingFaceTB/SmolVLM-500M-Instruct">Smarter</option>
+    <button id="voice">Voice on</button>
+    <select id="mdl" aria-label="Model">
+      <option value="florence">Detailed (fast)</option>
+      <option value="smol256">Ask anything (small)</option>
+      <option value="smol500">Ask anything (smarter)</option>
+    </select>
+    <select id="dev" aria-label="Mode">
+      <option value="webgpu">GPU</option>
+      <option value="wasm">Safe mode</option>
+    </select>
+    <select id="pers" aria-label="Personality">
+      <option value="plain">Plain</option>
+      <option value="serious">Serious</option>
+      <option value="funny">Funny</option>
+      <option value="sports">Sports commentator</option>
+      <option value="hype">Hype friend</option>
+      <option value="roast">Playful roast</option>
+      <option value="custom">Custom…</option>
     </select>
   </div>
-  <input id="prompt" value="In one short sentence, describe what the person is doing right now.">
+  <input id="custom" hidden placeholder="Describe the personality, e.g. a grumpy pirate">
+  <input id="prompt" hidden value="Describe what the person is doing and what they look like, in one or two sentences.">
 </div>
 
 <canvas id="c" hidden></canvas>
 
 <script type="module">
-import { AutoProcessor, AutoModelForVision2Seq, RawImage, env }
-  from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1";
+import {
+  AutoProcessor, AutoTokenizer, AutoModelForVision2Seq,
+  Florence2ForConditionalGeneration, RawImage, pipeline, env
+} from "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.1";
 
 env.allowLocalModels = false;
 env.useBrowserCache = true;
 
 const $ = id => document.getElementById(id);
 const v = $("v"), c = $("c"), ctx = c.getContext("2d", { willReadFrequently: true });
-let model = null, processor = null, loadedId = null;
-let running = false, facing = "user", stream = null, speak = true, last = "";
+const M = {
+  florence: "onnx-community/Florence-2-base-ft",
+  smol256: "HuggingFaceTB/SmolVLM-256M-Instruct",
+  smol500: "HuggingFaceTB/SmolVLM-500M-Instruct"
+};
+let model = null, processor = null, tokenizer = null, loadedKey = "";
+let running = false, facing = "user", stream = null, speak = true, last = "", tick = null;
+let writer = null, writerDev = "";
 
-const setStatus = (t, cls) => { $("status").textContent = t; $("dot").className = cls || ""; };
+const P = {
+  plain:   { style: "", rate: 1.1, pitch: 1 },
+  serious: { style: "a calm, serious, professional observer. Be precise and matter-of-fact, no jokes", rate: 1.0, pitch: 0.9 },
+  funny:   { style: "a funny, witty comedian. Make a light joke about what you see", rate: 1.15, pitch: 1.15 },
+  sports:  { style: "an over-excited live sports commentator calling the action like it's the final of the World Cup", rate: 1.3, pitch: 1.2 },
+  hype:    { style: "an enthusiastic best friend hyping the person up and complimenting them", rate: 1.2, pitch: 1.2 },
+  roast:   { style: "a playful roast comedian teasing the person in a cheeky, good-natured way", rate: 1.15, pitch: 1.05 },
+  custom:  { style: "", rate: 1.1, pitch: 1 }
+};
+const persona = () => {
+  const k = $("pers").value;
+  return k === "custom" ? ($("custom").value.trim() || "") : P[k].style;
+};
+
+async function loadWriter(device) {
+  if (writer && writerDev === device) return;
+  setStatus("Loading personality model…", "busy");
+  const gpu = device === "webgpu";
+  writer = await pipeline("text-generation", "HuggingFaceTB/SmolLM2-360M-Instruct", {
+    dtype: gpu ? "q4" : "q8", device,
+    progress_callback: p => {
+      if (p.status === "progress" && p.total)
+        setStatus(`Downloading personality… ${(p.loaded / 1e6).toFixed(0)} / ${(p.total / 1e6).toFixed(0)} MB`, "busy");
+    }
+  });
+  writerDev = device;
+}
+
+async function restyle(caption) {
+  const s = persona();
+  if (!s || !writer) return caption;
+  const out = await writer([
+    { role: "system", content: `You are ${s}. You are watching someone live through their camera. Rewrite the scene description as ONE short sentence spoken directly to them ("you"). No hashtags, no emojis, no quotes.` },
+    { role: "user", content: caption }
+  ], { max_new_tokens: 45, do_sample: true, temperature: 0.8, top_p: 0.9 });
+  const t = out[0].generated_text.at(-1).content.trim().replace(/^["']|["']$/g, "");
+  return t || caption;
+}
+
+function setStatus(t, cls) {
+  $("status").textContent = t;
+  $("status").className = cls === "err" ? "err" : "";
+  $("dot").className = cls === "err" ? "" : (cls || "");
+}
 
 async function startCam() {
   if (stream) stream.getTracks().forEach(t => t.stop());
@@ -75,26 +143,45 @@ async function startCam() {
   await v.play();
 }
 
-async function loadModel(id) {
-  if (loadedId === id) return;
-  $("bar").style.display = "block";
+async function hasF16() {
+  try { const a = await navigator.gpu.requestAdapter(); return !!a && a.features.has("shader-f16"); }
+  catch { return false; }
+}
+
+async function loadModel(which, device) {
+  const key = which + "|" + device;
+  if (loadedKey === key) return;
+  model = processor = tokenizer = null;
+  $("bar").style.display = "block"; $("fill").style.width = "0";
   const files = {};
   const progress_callback = p => {
     if (p.status === "progress" && p.total) {
       files[p.file] = [p.loaded, p.total];
       let a = 0, b = 0; for (const [x, y] of Object.values(files)) { a += x; b += y; }
       $("fill").style.width = (100 * a / b).toFixed(0) + "%";
-      setStatus(`Downloading model… ${(a / 1e6).toFixed(0)} / ${(b / 1e6).toFixed(0)} MB`, "busy");
+      setStatus(`Downloading… ${(a / 1e6).toFixed(0)} / ${(b / 1e6).toFixed(0)} MB`, "busy");
     }
   };
   setStatus("Loading model…", "busy");
-  processor = await AutoProcessor.from_pretrained(id, { progress_callback });
-  model = await AutoModelForVision2Seq.from_pretrained(id, {
-    dtype: { embed_tokens: "fp16", vision_encoder: "q4", decoder_model_merged: "q4" },
-    device: "webgpu",
-    progress_callback
-  });
-  loadedId = id;
+  const gpu = device === "webgpu";
+  const f = gpu && await hasF16() ? "fp16" : "fp32";
+  const id = M[which];
+
+  if (which === "florence") {
+    const dtype = gpu
+      ? { embed_tokens: f, vision_encoder: f, encoder_model: "q4", decoder_model_merged: "q4" }
+      : "q8";
+    model = await Florence2ForConditionalGeneration.from_pretrained(id, { dtype, device, progress_callback });
+    processor = await AutoProcessor.from_pretrained(id, { progress_callback });
+    tokenizer = await AutoTokenizer.from_pretrained(id, { progress_callback });
+  } else {
+    const dtype = gpu
+      ? { embed_tokens: f, vision_encoder: f, decoder_model_merged: "q4" }
+      : { embed_tokens: "q8", vision_encoder: "q8", decoder_model_merged: "q8" };
+    processor = await AutoProcessor.from_pretrained(id, { progress_callback });
+    model = await AutoModelForVision2Seq.from_pretrained(id, { dtype, device, progress_callback });
+  }
+  loadedKey = key;
   $("bar").style.display = "none";
 }
 
@@ -102,15 +189,27 @@ function grab() {
   const w = 384, h = Math.round(w * (v.videoHeight / v.videoWidth || 0.75));
   c.width = w; c.height = h;
   ctx.drawImage(v, 0, 0, w, h);
-  return RawImage.fromCanvas(c); // stays in memory only, never saved
+  return RawImage.fromCanvas(c); // in memory only, never saved
 }
 
 async function describe() {
   const image = grab();
-  const messages = [{ role: "user", content: [{ type: "image" }, { type: "text", text: $("prompt").value }] }];
+  if ($("mdl").value === "florence") {
+    const task = "<MORE_DETAILED_CAPTION>";
+    const text_inputs = tokenizer(processor.construct_prompts(task));
+    const vision_inputs = await processor(image);
+    const ids = await model.generate({ ...text_inputs, ...vision_inputs, max_new_tokens: 70 });
+    const raw = tokenizer.batch_decode(ids, { skip_special_tokens: false })[0];
+    const out = processor.post_process_generation(raw, task, image.size)[task] || "";
+    const cap = out.replace(/^The image (shows|is)\s*/i, "").replace(/^./, s => s.toUpperCase()).trim();
+    return restyle(cap);
+  }
+  const s = persona();
+  const q = (s ? `Answer as ${s}, speaking directly to the person. ` : "") + $("prompt").value;
+  const messages = [{ role: "user", content: [{ type: "image" }, { type: "text", text: q }] }];
   const text = processor.apply_chat_template(messages, { add_generation_prompt: true });
   const inputs = await processor(text, [image], { do_image_splitting: false });
-  const out = await model.generate({ ...inputs, max_new_tokens: 48, do_sample: false });
+  const out = await model.generate({ ...inputs, max_new_tokens: 50, do_sample: false });
   const n = inputs.input_ids.dims.at(-1);
   return processor.batch_decode(out.slice(null, [n, null]), { skip_special_tokens: true })[0].trim();
 }
@@ -119,60 +218,85 @@ function say(t) {
   if (!speak || !t || t === last) return;
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(t);
-  u.rate = 1.05;
+  const p = P[$("pers").value];
+  u.rate = p.rate; u.pitch = p.pitch;
   speechSynthesis.speak(u);
 }
 
+let first = true;
 async function loop() {
   while (running) {
     const t0 = performance.now();
+    clearInterval(tick);
+    tick = setInterval(() => {
+      const s = ((performance.now() - t0) / 1000).toFixed(0);
+      setStatus(first ? `First look, warming up GPU… ${s}s (can take 1–2 min)` : `Looking… ${s}s`, "busy");
+    }, 250);
     try {
-      setStatus("Looking…", "busy");
       const r = await describe();
+      clearInterval(tick);
       if (!running) break;
+      first = false;
       $("text").textContent = r || "…";
       say(r); last = r;
       setStatus(`Live · ${((performance.now() - t0) / 1000).toFixed(1)}s per look`, "live");
     } catch (e) {
-      setStatus("Error: " + e.message, ""); $("status").classList.add("err");
+      clearInterval(tick);
+      setStatus("Error: " + (e?.message || e) + " — try Safe mode", "err");
       running = false; $("go").textContent = "Start"; break;
     }
-    const wait = 1000 - (performance.now() - t0);
+    const wait = 800 - (performance.now() - t0);
     if (wait > 0) await new Promise(r => setTimeout(r, wait));
   }
 }
 
 $("go").onclick = async () => {
-  if (running) { running = false; $("go").textContent = "Start"; speechSynthesis.cancel(); setStatus("Paused", ""); return; }
-  if (!navigator.gpu) { setStatus("WebGPU is off. Settings → Apps → Safari → Advanced → Feature Flags → WebGPU", ""); $("status").classList.add("err"); return; }
-  // unlock speech on iOS (must happen inside a tap)
-  speechSynthesis.speak(new SpeechSynthesisUtterance(""));
+  if (running) {
+    running = false; clearInterval(tick);
+    $("go").textContent = "Start"; speechSynthesis.cancel(); setStatus("Paused", ""); return;
+  }
+  const device = $("dev").value;
+  if (device === "webgpu" && !navigator.gpu) {
+    setStatus("WebGPU is off. Turn it on in Settings → Apps → Safari → Advanced → Feature Flags, or pick Safe mode.", "err");
+    return;
+  }
+  speechSynthesis.speak(new SpeechSynthesisUtterance("")); // unlock voice on iPhone
+  $("go").disabled = true;
   try {
-    $("go").disabled = true;
     await startCam();
-    await loadModel($("size").value);
-    running = true; $("go").textContent = "Stop";
+    await loadModel($("mdl").value, device);
+    if ($("mdl").value === "florence" && persona()) await loadWriter(device);
+    first = true; running = true; $("go").textContent = "Stop";
     loop();
   } catch (e) {
-    setStatus("Error: " + e.message, ""); $("status").classList.add("err");
+    setStatus("Error: " + (e?.message || e) + (device === "webgpu" ? " — try Safe mode" : ""), "err");
   } finally { $("go").disabled = false; }
 };
 
 $("flip").onclick = async () => {
   facing = facing === "user" ? "environment" : "user";
-  try { await startCam(); } catch (e) { setStatus("Camera error: " + e.message); }
+  try { await startCam(); } catch (e) { setStatus("Camera error: " + e.message, "err"); }
 };
 
 $("voice").onclick = () => {
   speak = !speak;
   $("voice").textContent = speak ? "Voice on" : "Voice off";
-  $("voice").classList.toggle("on", speak);
   if (!speak) speechSynthesis.cancel();
 };
 
-$("size").onchange = async () => {
-  const was = running; running = false; $("go").textContent = "Start";
-  if (was) { await new Promise(r => setTimeout(r, 300)); $("go").click(); }
+function restartIfRunning() {
+  $("prompt").hidden = $("mdl").value === "florence";
+  if (running) { running = false; clearInterval(tick); $("go").textContent = "Start"; setStatus("Tap Start to switch", ""); }
+}
+$("mdl").onchange = restartIfRunning;
+$("dev").onchange = restartIfRunning;
+$("pers").onchange = () => {
+  $("custom").hidden = $("pers").value !== "custom";
+  // switching style needs the personality model loaded (Detailed mode only)
+  if ($("mdl").value === "florence" && persona() && !writer) restartIfRunning();
+};
+$("custom").onchange = () => {
+  if ($("mdl").value === "florence" && persona() && !writer) restartIfRunning();
 };
 </script>
 </body>
