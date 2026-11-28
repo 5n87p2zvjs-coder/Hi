@@ -88,6 +88,26 @@ let model = null, processor = null, tokenizer = null, loadedKey = "";
 let running = false, facing = "user", stream = null, speak = true, last = "", tick = null;
 let writer = null, writerDev = "";
 
+// ---- remember settings + recover from Safari memory crashes ----
+const SAVE = ["mdl", "dev", "pers", "custom", "prompt"];
+const store = {
+  get(k) { try { return localStorage.getItem("le_" + k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem("le_" + k, v); } catch {} },
+  del(k) { try { localStorage.removeItem("le_" + k); } catch {} }
+};
+for (const k of SAVE) { const v = store.get(k); if (v !== null) $(k).value = v; }
+for (const k of SAVE) $(k).addEventListener("change", () => store.set(k, $(k).value));
+try { navigator.storage?.persist?.(); } catch {} // ask iOS to keep downloaded models
+
+let crashNote = "";
+if (store.get("busy")) {
+  // the tab died while loading/running last time → step down to lighter settings
+  if ($("pers").value !== "plain") { $("pers").value = "plain"; store.set("pers", "plain"); crashNote = "Safari ran out of memory last time, so Personality is set to Plain."; }
+  else if ($("mdl").value === "smol500") { $("mdl").value = "smol256"; store.set("mdl", "smol256"); crashNote = "Safari ran out of memory last time, so I switched to the small model."; }
+  else crashNote = "Safari ran out of memory last time. Close other tabs and try again.";
+  store.del("busy");
+}
+
 const P = {
   plain:   { style: "", rate: 1.1, pitch: 1 },
   serious: { style: "a calm, serious, professional observer. Be precise and matter-of-fact, no jokes", rate: 1.0, pitch: 0.9 },
@@ -106,7 +126,7 @@ async function loadWriter(device) {
   if (writer && writerDev === device) return;
   setStatus("Loading personality model…", "busy");
   const gpu = device === "webgpu";
-  writer = await pipeline("text-generation", "HuggingFaceTB/SmolLM2-360M-Instruct", {
+  writer = await pipeline("text-generation", "HuggingFaceTB/SmolLM2-135M-Instruct", {
     dtype: gpu ? "q4" : "q8", device,
     progress_callback: p => {
       if (p.status === "progress" && p.total)
@@ -169,7 +189,7 @@ async function loadModel(which, device) {
 
   if (which === "florence") {
     const dtype = gpu
-      ? { embed_tokens: f, vision_encoder: f, encoder_model: "q4", decoder_model_merged: "q4" }
+      ? { embed_tokens: f, vision_encoder: "q4", encoder_model: "q4", decoder_model_merged: "q4" }
       : "q8";
     model = await Florence2ForConditionalGeneration.from_pretrained(id, { dtype, device, progress_callback });
     processor = await AutoProcessor.from_pretrained(id, { progress_callback });
@@ -236,12 +256,14 @@ async function loop() {
       const r = await describe();
       clearInterval(tick);
       if (!running) break;
+      if (first) store.del("busy"); // survived loading + first look
       first = false;
       $("text").textContent = r || "…";
       say(r); last = r;
       setStatus(`Live · ${((performance.now() - t0) / 1000).toFixed(1)}s per look`, "live");
     } catch (e) {
       clearInterval(tick);
+      store.del("busy");
       setStatus("Error: " + (e?.message || e) + " — try Safe mode", "err");
       running = false; $("go").textContent = "Start"; break;
     }
@@ -262,6 +284,7 @@ $("go").onclick = async () => {
   }
   speechSynthesis.speak(new SpeechSynthesisUtterance("")); // unlock voice on iPhone
   $("go").disabled = true;
+  store.set("busy", "1");
   try {
     await startCam();
     await loadModel($("mdl").value, device);
@@ -269,6 +292,7 @@ $("go").onclick = async () => {
     first = true; running = true; $("go").textContent = "Stop";
     loop();
   } catch (e) {
+    store.del("busy");
     setStatus("Error: " + (e?.message || e) + (device === "webgpu" ? " — try Safe mode" : ""), "err");
   } finally { $("go").disabled = false; }
 };
@@ -295,6 +319,10 @@ $("pers").onchange = () => {
   // switching style needs the personality model loaded (Detailed mode only)
   if ($("mdl").value === "florence" && persona() && !writer) restartIfRunning();
 };
+$("prompt").hidden = $("mdl").value === "florence";
+$("custom").hidden = $("pers").value !== "custom";
+if (crashNote) setStatus(crashNote, "err");
+
 $("custom").onchange = () => {
   if ($("mdl").value === "florence" && persona() && !writer) restartIfRunning();
 };
